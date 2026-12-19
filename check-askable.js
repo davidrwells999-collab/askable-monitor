@@ -41,19 +41,22 @@ if (!GH_SECRETS_PAT) {
   process.exit(1);
 }
 
-// Field paths verified against the live schema on 2026-08-18 via targeted probing
-// (introspection is disabled on this endpoint). `information.title`/`information.body`
-// exist but return "Unauthorized" for participant-scoped tokens — `name` is the
-// closest available title-equivalent visible to participants. No description field
-// is accessible on this list query with a participant token.
+// Field paths mirror the participant app's own `Opportunities` query
+// (my.askable.com bundle; introspection is disabled on this endpoint). Every
+// field here must also appear in the app's query: from 2026-12-17 Askable
+// started rejecting the top-level `name` field for participant tokens with
+// "This operation is not allowed" (code 400), which failed every poll for ~2.5
+// days. The app now titles opportunities from `config.information.short_description`.
 const QUERY = `query Opportunities($search: OpportunitySearchInput!) {
   opportunitiesListSearch(search: $search) {
     _id
-    name
     type
     status
     approved_date
     config {
+      information {
+        short_description
+      }
       incentive {
         value
         currency_symbol
@@ -61,6 +64,10 @@ const QUERY = `query Opportunities($search: OpportunitySearchInput!) {
     }
   }
 }`;
+
+function opportunityTitle(opp) {
+  return opp.config?.information?.short_description?.trim() || null;
+}
 
 // Kinde rotates the refresh token on every use (confirmed via Network tab
 // 2026-08-27: response includes a new `refresh_token` differing from the one
@@ -283,7 +290,7 @@ async function runForUser(user) {
       const state = seenDebug.has(opp._id) ? "live-last-poll" : "NEW-THIS-POLL";
       const ageDays = ((Date.now() - opportunityRefTime(opp)) / 86400000).toFixed(1);
       const freshFlag = isFresh(opp) ? `fresh ${ageDays}d` : `STALE ${ageDays}d`;
-      console.log(`  - ${opp._id} | ${state} | ${freshFlag} | ${opp.name || "(untitled)"} | ${reward} | ${opportunityTypeLabel(opp.type)} | ${opp.status} | approved ${opp.approved_date}`);
+      console.log(`  - ${opp._id} | ${state} | ${freshFlag} | ${opportunityTitle(opp) || "(untitled)"} | ${reward} | ${opportunityTypeLabel(opp.type)} | ${opp.status} | approved ${opp.approved_date}`);
     }
     console.log(`[${user.name}] ${opportunities.length} live total`);
     return;
@@ -301,7 +308,7 @@ async function runForUser(user) {
   const toAlert = firstSeen.filter(isFresh);
   for (const opp of firstSeen.filter((o) => !isFresh(o))) {
     const ageDays = ((Date.now() - opportunityRefTime(opp)) / 86400000).toFixed(1);
-    console.log(`[${user.name}] suppressed stale reissue (approved ${ageDays}d ago): ${opp._id} ${opp.name || "(untitled)"}`);
+    console.log(`[${user.name}] suppressed stale reissue (approved ${ageDays}d ago): ${opp._id} ${opportunityTitle(opp) || "(untitled)"}`);
   }
 
   if (toAlert.length === 0) {
@@ -311,7 +318,7 @@ async function runForUser(user) {
     for (const opp of toAlert) {
       const incentive = opp.config?.incentive;
       const reward = incentive ? `${incentive.currency_symbol}${incentive.value}` : "reward unknown";
-      const title = opp.name || "New Askable opportunity";
+      const title = opportunityTitle(opp) || "New Askable opportunity";
       const typeLabel = opportunityTypeLabel(opp.type);
       await notify(user.ntfyTopic, `New Askable opportunity - ${reward} - ${typeLabel}`, title);
     }
