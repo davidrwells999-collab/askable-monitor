@@ -41,28 +41,41 @@ if (!GH_SECRETS_PAT) {
   process.exit(1);
 }
 
-// Field paths mirror the participant app's own `Opportunities` query
-// (my.askable.com bundle; introspection is disabled on this endpoint). Every
-// field here must also appear in the app's query: from 2026-12-17 Askable
-// started rejecting the top-level `name` field for participant tokens with
-// "This operation is not allowed" (code 400), which failed every poll for ~2.5
-// days. The app now titles opportunities from `config.information.short_description`.
+// Askable only accepts the participant app's own query shape. Since 2026-12-17
+// any other selection (a trimmed field list, even `{ _id }` alone) is rejected
+// with "This operation is not allowed" (code 400, HTTP 200), which failed every
+// poll for ~2.5 days. This is the exact document my.askable.com sends, copied
+// from the browser's Network tab on 2026-12-19. Don't add, remove or rename
+// fields: if Askable changes the app's query, recapture it from the Network
+// tab (operationName "Opportunities" on the home screen) and paste it here.
 const QUERY = `query Opportunities($search: OpportunitySearchInput!) {
   opportunitiesListSearch(search: $search) {
-    _id
-    type
-    status
-    approved_date
-    config {
-      information {
-        short_description
-      }
-      incentive {
-        value
-        currency_symbol
-      }
-    }
+    _id type status approved_date strongMatch
+    bookingSessions: session { _id start __typename }
+    booking_window { start end __typename }
+    submissions(viewer: true) { _id status __typename }
+    config { ...BookingDetailsConfig location { city __typename } __typename }
+    participantStudySettings { _id hidden __typename }
+    __typename
   }
+}
+fragment BookingDetailsConfig on BookingConfig {
+  experiments { zero_dollar_incentive __typename }
+  recruitment { byo byo_type __typename }
+  is_onboarding_task
+  online_task { type links { url _id name __typename } required_device required_features __typename }
+  options { review_submission __typename }
+  additional_participant_instructions { enabled content __typename }
+  longitudinal_study { participant_workload { frequency measure time __typename } period { time frequency __typename } __typename }
+  information { short_description brief_summary special_instructions __typename }
+  configBookingSession: session { duration __typename }
+  incentive { value currency_code currency_symbol __typename }
+  in_context { location_type __typename }
+  remote { askable_live __typename }
+  unmoderated { recording_options { camera microphone screen __typename } __typename }
+  location { city __typename }
+  criteria { meta_identity_locales { value locale __typename } __typename }
+  __typename
 }`;
 
 function opportunityTitle(opp) {
@@ -214,7 +227,10 @@ async function requestOpportunities(user, accessToken) {
     throw new Error(`GraphQL errors: ${JSON.stringify(json.errors)}`);
   }
 
-  return { opportunities: json.data.opportunitiesListSearch || [] };
+  // Studies hidden in the app (participantStudySettings.hidden) are never
+  // alerted on or counted as live.
+  const all = (json.data.opportunitiesListSearch || []).filter(Boolean);
+  return { opportunities: all.filter((o) => !o.participantStudySettings?.hidden) };
 }
 
 // A freshly minted access token is occasionally rejected by the GraphQL endpoint
