@@ -169,10 +169,16 @@ function isFresh(opp) {
 async function requestOpportunities(user, accessToken) {
   const res = await fetch("https://graphql.askable.com/graphql", {
     method: "POST",
+    // Mirrors the participant web app (my.askable.com), whose urql client sends
+    // `x-askable-client-platform: web` on every request. Suspected gate behind
+    // the 2026-12-17 "This operation is not allowed" (code 400) outage.
     headers: {
       Authorization: `Bearer ${accessToken}`,
       "Content-Type": "application/json",
       Accept: "application/json",
+      "x-askable-client-platform": "web",
+      Origin: "https://my.askable.com",
+      Referer: "https://my.askable.com/",
     },
     body: JSON.stringify({
       operationName: "Opportunities",
