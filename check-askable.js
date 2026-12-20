@@ -11,6 +11,15 @@
 
 import { readFileSync, writeFileSync, existsSync } from "fs";
 import { execFileSync } from "child_process";
+import {
+  ActionRequiredError,
+  loadFailureState,
+  recordFailure,
+  recordSuccess,
+  saveFailureState,
+} from "./failure-alerts.js";
+
+const FAILURE_STATE_FILE = "failure-state.json";
 
 // Public SPA client id (visible in every issued JWT's `azp` claim) — not a secret.
 const KINDE_CLIENT_ID = "182a37880de0443b8748b4af3a6d2f0f";
@@ -98,12 +107,17 @@ async function refreshAccessToken(user) {
   });
 
   if (!res.ok) {
-    await notify(
-      user.ntfyTopic,
-      "Askable refresh token expired",
-      "The refresh token was rejected — it's likely expired or was revoked. Do a fresh browser login and update the refresh-token secret by hand."
-    );
-    throw new Error(`Refresh failed: ${res.status} ${await res.text()}`);
+    const detail = `Refresh failed: ${res.status} ${await res.text()}`;
+    // Only these mean the token itself was rejected. Rate limits and 5xx are
+    // the auth server's problem and don't need a fresh login.
+    if ([400, 401, 403].includes(res.status)) {
+      throw new ActionRequiredError(
+        "Askable refresh token expired",
+        "The refresh token was rejected — it's likely expired or was revoked. Do a fresh browser login and update the refresh-token secret by hand.",
+        detail
+      );
+    }
+    throw new Error(detail);
   }
 
   const json = await res.json();
@@ -219,7 +233,7 @@ async function requestOpportunities(user, accessToken) {
     // Askable's GraphQL API returns HTTP 200 even for auth failures, with the
     // real status embedded in extensions.code (discovered 2026-08-19: a real
     // token expiry silently failed for ~4 hours because only the HTTP-level
-    // 401/403 check above was firing the alert).
+    // 401/403 check above was recognised as an auth failure).
     const authFail = json.errors.some((e) => e.extensions?.code === 401 || e.extensions?.code === 403);
     if (authFail) {
       return { authFail: true, detail: `GraphQL ${JSON.stringify(json.errors)}` };
@@ -237,8 +251,8 @@ async function requestOpportunities(user, accessToken) {
 // with a 401/403 (seen 2026-08-29, 2026-08-30, back-to-back on 2026-09-02, and
 // three-in-a-row on 2026-09-05), then works on the next 5-min run — most likely
 // Kinde->Askable propagation lag or a transient blip. Retry the same token up
-// to 5 times, 5s apart, before treating it as a real auth failure worth
-// alerting on.
+// to 5 times, 5s apart, before failing the run. Longer blips (2026-12-20) are
+// absorbed by the consecutive-failure threshold in failure-alerts.js.
 const AUTH_RETRY_ATTEMPTS = 5;
 
 async function fetchOpportunities(user, accessToken) {
@@ -251,19 +265,14 @@ async function fetchOpportunities(user, accessToken) {
   }
 
   if (result.authFail) {
-    await notify(
-      user.ntfyTopic,
-      "Askable auth failing after refresh",
-      `The opportunities query was rejected ${AUTH_RETRY_ATTEMPTS + 1} times, ~5s apart, right after a successful token refresh (${result.detail}) — something's wrong beyond normal expiry. Needs investigation.`
-    );
-    throw new Error(`Auth failed after ${AUTH_RETRY_ATTEMPTS} retries: ${result.detail}`);
+    throw new Error(`Auth failed after ${AUTH_RETRY_ATTEMPTS} retries, right after a successful token refresh: ${result.detail}`);
   }
 
   return result.opportunities;
 }
 
 async function notify(topic, title, message) {
-  await fetch(`https://ntfy.sh/${topic}`, {
+  const res = await fetch(`https://ntfy.sh/${topic}`, {
     method: "POST",
     headers: {
       Title: title,
@@ -272,6 +281,7 @@ async function notify(topic, title, message) {
     },
     body: message,
   });
+  return res.ok;
 }
 
 function loadSeenIds(seenFile) {
@@ -293,12 +303,13 @@ async function runForUser(user) {
   try {
     await saveRefreshToken(user, refreshToken);
   } catch (err) {
-    await notify(
-      user.ntfyTopic,
+    // Pass on gh's stderr only: err.message and err.spawnargs hold the full
+    // command line, including the new token, and would end up in the run log.
+    throw new ActionRequiredError(
       "Askable refresh token NOT saved",
-      `Refresh succeeded but writing the rotated token back to ${user.refreshSecretName} failed. The old refresh token is now burned — the next run will fail unless this is fixed by hand.`
+      `Refresh succeeded but writing the rotated token back to ${user.refreshSecretName} failed. The old refresh token is now burned — the next run will fail unless this is fixed by hand.`,
+      err.stderr?.toString().trim() || err.code
     );
-    throw err;
   }
 
   const opportunities = await fetchOpportunities(user, accessToken);
@@ -367,15 +378,20 @@ async function main() {
     process.exit(1);
   }
 
+  const failureState = loadFailureState(FAILURE_STATE_FILE);
   let failures = 0;
   for (const user of active) {
+    const send = (title, message) => notify(user.ntfyTopic, title, message);
     try {
       await runForUser(user);
+      failureState[user.name] = await recordSuccess(failureState[user.name], send);
     } catch (err) {
       console.error(`[${user.name}]`, err);
       failures++;
+      failureState[user.name] = await recordFailure(failureState[user.name], err, send);
     }
   }
+  saveFailureState(FAILURE_STATE_FILE, failureState);
 
   if (failures > 0) process.exit(1);
 }
