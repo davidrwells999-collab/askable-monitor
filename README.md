@@ -66,6 +66,18 @@ the Askable app's own display for live opportunities on 2026-09-02:
 `7` = Recurring survey. Codes `1` and `3` have never been observed and have
 no confirmed label — an unrecognized code falls back to `Type N`.
 
+## Failure alerts
+
+- Any error alerts after 3 failed runs in a row (about 10-15 minutes), so
+  one-off blips stay quiet.
+- A rejected or unsaved refresh token alerts on the first failure, because it
+  needs a manual fix.
+- Each outage alerts once, followed by one message when checks recover.
+
+The count is kept per user in `failure-state.json`, committed by the workflow
+alongside the seen-opportunities files. The rules are in `failure-alerts.js`;
+run `npm test` to check them.
+
 ## Alert filtering: freshness gate
 
 Askable periodically re-surfaces long-since-approved opportunities in the
